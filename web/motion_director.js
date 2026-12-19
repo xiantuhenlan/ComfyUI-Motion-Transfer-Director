@@ -27,6 +27,28 @@ async function runDirector(node,report,{signal}={}){
  if(!String(shot.prompt||'').trim())throw new Error('请先填写当前分镜提示词，不能为空或只有空格');
  signal?.throwIfAborted();
  let promptId=null,observedPrompt=null,started=false,activeNode=null,currentPhase='',currentDetail='',cancelSent=false,nextCancel=0;
+ let missingChecks=0;
+ const deliveredVideo=outputs=>{
+   const files=[];
+   for(const key of targets){
+     const kind=all[key].class_type;
+     if(/preview/i.test(kind))continue;
+     const priority=/^Xiantu(?:MotionDirector|FullReplacement)SaveVideo$/.test(kind)?0:
+       /SaveVideo|VideoSave|VideoCombine|VSRDecodeStreamSave/i.test(kind)?1:2;
+     const scan=value=>{
+       if(!value||typeof value!=='object')return;
+       if(value.filename){
+         if((!value.type||value.type==='output')&&/\.(mp4|webm|mov|mkv)$/i.test(value.filename))files.push({priority,file:value});
+         return;
+       }
+       for(const child of Object.values(value))scan(child);
+     };
+     scan(outputs?.[key]);
+   }
+   files.sort((a,b)=>a.priority-b.priority||String(a.file.subfolder||'').localeCompare(String(b.file.subfolder||''))||a.file.filename.localeCompare(b.file.filename));
+   if(!files.length)throw new Error('工作流执行结束，但本导演台没有已保存的视频。请检查保存节点和输出类型。');
+   return files[0].file;
+ };
  const early=[],listeners=[],nodeAliases=new Map(),nodeStates=new Map();
  const emit=state=>{if(!signal?.aborted)report(state);};
  const label=key=>{
@@ -80,8 +102,30 @@ async function runDirector(node,report,{signal}={}){
      }
      const r=await api.fetchApi(`/history/${encodeURIComponent(promptId)}`);if(!r.ok)throw new Error('无法读取任务执行状态');const h=(await r.json())[promptId];
      if(h){const errors=(h.status?.messages||[]).filter(m=>['execution_error','execution_interrupted'].includes(m[0]));if(errors.length){if(signal?.aborted&&errors[0][0]==='execution_interrupted')throw new DOMException('当前任务已停止','AbortError');throw new Error(errors[0][1]?.exception_message||'任务已中断');}
-       if(h.status?.completed||h.status?.status_str==='success'){const files=[];const scan=v=>{if(!v||typeof v!=='object')return;if(v.filename&&/\.(mp4|webm|mov|mkv)$/i.test(v.filename))files.push(v);else for(const x of Object.values(v))scan(x);};scan(h.outputs);report({phase:'已完成',detail:'',value:1,max:1,node:null});return {promptId,file:files.at(-1)||null};}}
-     if(!started||signal?.aborted){const q=await api.fetchApi('/queue');if(q.ok){const state=await q.json(),running=(state.queue_running||[]).some(x=>x[1]===promptId),pending=state.queue_pending||[],position=pending.findIndex(x=>x[1]===promptId);if(signal?.aborted&&cancelSent&&!running&&position<0)throw new DOMException('当前任务已停止','AbortError');if(running&&!started){started=true;observedPrompt=promptId;emit({phase:'工作流执行中',detail:'等待当前节点状态',max:0,value:0});}else if(position>=0)emit({phase:'排队中',detail:`前面 ${position+(state.queue_running?.length||0)} 个任务`,max:0,value:0});}}
+       if(h.status?.status_str==='error')throw new Error('任务执行失败，请检查执行记录');
+       if(h.status?.completed||h.status?.status_str==='success'){
+         const file=deliveredVideo(h.outputs);
+         report({phase:'已完成',detail:'',value:1,max:1,node:null});
+         return {promptId,file};
+       }
+     }
+     const q=await api.fetchApi('/queue');
+     if(!q.ok)throw new Error('无法读取本次任务的队列状态');
+     const state=await q.json();
+     const running=(state.queue_running||[]).some(x=>x[1]===promptId);
+     const position=(state.queue_pending||[]).findIndex(x=>x[1]===promptId);
+     if(running||position>=0||h)missingChecks=0;
+     else if(signal?.aborted&&cancelSent)throw new DOMException('当前任务已停止','AbortError');
+     else if(++missingChecks>=4){
+       // Verify the history again after the queue snapshot. No timeout on a queued or running job.
+       const latest=await api.fetchApi('/history/'+encodeURIComponent(promptId));
+       if(!latest.ok)throw new Error('无法复核任务执行记录');
+       if(!(await latest.json())[promptId])throw new Error('本次任务已不在队列中，且没有完成记录。可能已被移除，请检查队列后重试。');
+       missingChecks=0;
+       continue;
+     }
+     if(running&&!started){started=true;observedPrompt=promptId;emit({phase:'工作流执行中',detail:'等待当前节点状态',max:0,value:0});}
+     else if(position>=0)emit({phase:'排队中',detail:'前面 '+(position+(state.queue_running?.length||0))+' 个任务',max:0,value:0});
      await new Promise(resolve=>setTimeout(resolve,700));
    }
  }finally{for(const [name,handler] of listeners)api.removeEventListener(name,handler);}
